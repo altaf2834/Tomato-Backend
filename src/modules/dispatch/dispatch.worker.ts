@@ -1,10 +1,12 @@
 import { Worker } from 'bullmq';
 import { pool, withTransaction } from '../../db/pool';
+import { redis } from '../../redis/client';
 import { nearbyOnlineRiders } from '../riders/location';
 import { bullConnection, dispatchQueue, enqueueAssign, OFFER_TTL_MS } from './dispatch.queue';
 
 const RADIUS_KM = 5;
 const RETRY_MS = 3000;
+const alive = (orderId: string) => `dispatch:alive:${orderId}`; // heartbeat of an order's dispatch loop
 
 // Offer a rider only if (active orders + pending offers) is below capacity.
 // The rider row lock serialises parallel workers competing for the same rider.
@@ -30,6 +32,7 @@ async function assign(orderId: string) {
   const { rows: [o] } = await pool.query(
     `SELECT o.status, o.rider_id, r.lat, r.lng FROM orders o JOIN restaurants r ON r.id = o.restaurant_id WHERE o.id = $1`, [orderId]);
   if (!o || o.status !== 'READY' || o.rider_id) return;
+  await redis.set(alive(orderId), '1', 'EX', 15);
   const { rowCount } = await pool.query(`SELECT 1 FROM offers WHERE order_id = $1 AND status = 'PENDING'`, [orderId]);
   if (rowCount) return;
   for (const riderId of await nearbyOnlineRiders(o.lat, o.lng, RADIUS_KM)) {
@@ -54,4 +57,24 @@ export function startDispatchWorker() {
   }, { connection: bullConnection, concurrency: 10 });
   worker.on('failed', (job, err) => console.error(`dispatch job ${job?.name} failed`, err));
   return worker;
+}
+
+// Self-healing. If Redis restarts it forgets queued jobs and offer timers, but Postgres still knows the truth:
+// expire offers whose timer was lost, and restart dispatch for READY orders whose loop stopped.
+export function startRecoverySweeper() {
+  const timer = setInterval(async () => {
+    try {
+      const { rows: stale } = await pool.query(
+        `UPDATE offers SET status = 'EXPIRED' WHERE status = 'PENDING' AND expires_at < now() - interval '5 seconds' RETURNING order_id`);
+      for (const r of stale) await enqueueAssign(r.order_id);
+      const { rows } = await pool.query(
+        `SELECT o.id FROM orders o WHERE o.status = 'READY' AND o.rider_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'PENDING') LIMIT 500`);
+      for (const { id } of rows) if (!(await redis.exists(alive(id)))) await enqueueAssign(id);
+    } catch (err) {
+      console.error('recovery sweep failed', err);
+    }
+  }, 10_000);
+  timer.unref();
+  return timer;
 }

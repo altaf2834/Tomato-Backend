@@ -104,6 +104,8 @@ The design stays correct with several app instances, because correctness lives i
 
 **How location writes scale.** A ping never touches Postgres. It is one Redis pipeline: `GEOADD` (latest position, overwritten in place) plus `ZADD` (last-seen time). 100 riders pinging every 5 s is 20 writes/s, and 50,000 orders/day is far below Redis capacity. "Nearest riders" is a single `GEOSEARCH`. Riders silent for 60 s are filtered out at query time and swept by a background job. For a larger deployment, Redis can be sharded by city/geohash, and pings batched.
 
+**Recovery after a Redis restart.** Postgres is the source of truth; Redis holds only the queue, timers and rider positions. A background sweep every 10 s expires offers whose timer was lost and restarts dispatch for any READY order with no rider and no live dispatch loop, so a Redis restart cannot strand an order. Riders reappear on their next ping.
+
 **Payments.** The signature is verified over the raw body with a timing-safe compare, timestamps older than 5 minutes are rejected, event ids are stored (`payment_events` primary key) so a replay is a no-op, and the amount must match the order total.
 
 **AI support.** The model has two tools (`get_order_status`, `get_delay_analysis`) that read real order data, scoped to what the caller may see. The prompt forbids stating anything a tool did not return, the response also includes the status straight from the database, and if the LLM is unavailable the endpoint answers from the same data using templates. Delay reasons for ops (`PAYMENT_PENDING`, `RESTAURANT_NOT_ACCEPTING`, `RESTAURANT_PREPARING_SLOW`, `NO_RIDER_AVAILABLE`, `RIDER_SLOW_TO_PICKUP`, `DELIVERY_SLOW`) come from deterministic rules on time-in-stage, not from the model.

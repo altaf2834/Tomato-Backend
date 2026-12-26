@@ -3,7 +3,7 @@ import { env } from './config/env';
 import { pool } from './db/pool';
 import { ensureAdmin } from './db/seed';
 import { dispatchQueue } from './modules/dispatch/dispatch.queue';
-import { startDispatchWorker } from './modules/dispatch/dispatch.worker';
+import { startDispatchWorker, startRecoverySweeper } from './modules/dispatch/dispatch.worker';
 import { startOfflineSweeper } from './modules/riders/location';
 import { redis } from './redis/client';
 
@@ -11,6 +11,7 @@ const server = app.listen(env.PORT, () => console.log(`Listening on ${env.PORT}`
 ensureAdmin().catch((e) => console.error('Admin seed failed', e));
 const worker = startDispatchWorker();
 startOfflineSweeper();
+startRecoverySweeper();
 
 function shutdown() {
   server.close(async () => {
