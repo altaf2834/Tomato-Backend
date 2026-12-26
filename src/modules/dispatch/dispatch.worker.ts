@@ -1,0 +1,57 @@
+import { Worker } from 'bullmq';
+import { pool, withTransaction } from '../../db/pool';
+import { nearbyOnlineRiders } from '../riders/location';
+import { bullConnection, dispatchQueue, enqueueAssign, OFFER_TTL_MS } from './dispatch.queue';
+
+const RADIUS_KM = 5;
+const RETRY_MS = 3000;
+
+// Offer a rider only if (active orders + pending offers) is below capacity.
+// The rider row lock serialises parallel workers competing for the same rider.
+async function tryOffer(orderId: string, riderId: string): Promise<string | null> {
+  return withTransaction(async (db) => {
+    const { rows: [r] } = await db.query('SELECT capacity, active_orders FROM riders WHERE id = $1 FOR UPDATE', [riderId]);
+    if (!r) return null;
+    const { rows: [p] } = await db.query(`SELECT count(*)::int AS n FROM offers WHERE rider_id = $1 AND status = 'PENDING'`, [riderId]);
+    if (r.active_orders + p.n >= r.capacity) return null;
+    const { rows } = await db.query(
+      `INSERT INTO offers (order_id, rider_id, expires_at)
+       SELECT o.id, $2, now() + $3 * interval '1 millisecond' FROM orders o
+       WHERE o.id = $1 AND o.status = 'READY' AND o.rider_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM offers x WHERE x.order_id = $1 AND x.rider_id = $2 AND x.expires_at > now() - interval '2 minutes')
+       ON CONFLICT DO NOTHING RETURNING id`,
+      [orderId, riderId, OFFER_TTL_MS],
+    );
+    return rows[0]?.id ?? null;
+  });
+}
+
+async function assign(orderId: string) {
+  const { rows: [o] } = await pool.query(
+    `SELECT o.status, o.rider_id, r.lat, r.lng FROM orders o JOIN restaurants r ON r.id = o.restaurant_id WHERE o.id = $1`, [orderId]);
+  if (!o || o.status !== 'READY' || o.rider_id) return;
+  const { rowCount } = await pool.query(`SELECT 1 FROM offers WHERE order_id = $1 AND status = 'PENDING'`, [orderId]);
+  if (rowCount) return;
+  for (const riderId of await nearbyOnlineRiders(o.lat, o.lng, RADIUS_KM)) {
+    const offerId = await tryOffer(orderId, riderId);
+    if (offerId) {
+      await dispatchQueue.add('expire', { offerId }, { delay: OFFER_TTL_MS, removeOnComplete: true });
+      return;
+    }
+  }
+  await enqueueAssign(orderId, RETRY_MS); // nobody free yet: keep trying while the order is READY
+}
+
+async function expire(offerId: string) {
+  const { rows } = await pool.query(`UPDATE offers SET status = 'EXPIRED' WHERE id = $1 AND status = 'PENDING' RETURNING order_id`, [offerId]);
+  if (rows[0]) await enqueueAssign(rows[0].order_id);
+}
+
+export function startDispatchWorker() {
+  const worker = new Worker('dispatch', async (job) => {
+    if (job.name === 'assign') await assign(job.data.orderId);
+    else if (job.name === 'expire') await expire(job.data.offerId);
+  }, { connection: bullConnection, concurrency: 10 });
+  worker.on('failed', (job, err) => console.error(`dispatch job ${job?.name} failed`, err));
+  return worker;
+}
