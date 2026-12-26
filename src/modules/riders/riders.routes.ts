@@ -4,7 +4,7 @@ import { pool, withTransaction } from '../../db/pool';
 import { AppError } from '../../lib/errors';
 import { h, uuid } from '../../lib/http';
 import { requireRole } from '../../middleware/auth';
-import { publishOrderEvent, publishRiderLocation } from '../tracking/tracking.service';
+import { markRiderBusy, publishOrderEvent, publishRiderLocation } from '../tracking/tracking.service';
 import { recordLocation } from './location';
 
 const self = (req: any, res: any) => {
@@ -44,6 +44,7 @@ ridersRouter.post('/:id/offers/:offerId/accept', requireRole('rider'), h(async (
     if (!bound.rowCount) throw conflict();
     return { order_id: o.order_id, status: 'ASSIGNED' };
   });
+  await markRiderBusy(riderId);
   await publishOrderEvent(result.order_id, 'assigned', { rider_id: riderId });
   res.json(result);
 }));

@@ -44,6 +44,15 @@ export async function createOrder(customerId: string, key: string, input: { rest
   });
 }
 
+// Other orders the same rider is carrying from the same restaurant (one pickup, several drops).
+export async function batchedWith(o: any): Promise<string[]> {
+  if (!o.rider_id) return [];
+  const { rows } = await pool.query(
+    `SELECT id FROM orders WHERE rider_id = $1 AND restaurant_id = $2 AND id <> $3 AND status IN ('READY','PICKED_UP')`,
+    [o.rider_id, o.restaurant_id, o.id]);
+  return rows.map((r) => r.id as string);
+}
+
 export async function getOrder(user: User, id: string) {
   const { rows: [o] } = await pool.query('SELECT * FROM orders WHERE id = $1', [id]);
   if (!o || !canSee(user, o)) throw new AppError(404, 'NOT_FOUND', 'Order not found');

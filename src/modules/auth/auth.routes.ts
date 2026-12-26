@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { loginLimiter, registerLimiter } from '../../middleware/rateLimit';
 import { login, register } from './auth.service';
 
 const credentials = { email: z.string().email().toLowerCase(), password: z.string().min(8).max(72) };
@@ -14,7 +15,7 @@ const registerSchema = z.discriminatedUnion('role', [
 
 export const authRouter = Router();
 
-authRouter.post('/register', async (req, res, next) => {
+authRouter.post('/register', registerLimiter, async (req, res, next) => {
   try {
     res.status(201).json(await register(registerSchema.parse(req.body)));
   } catch (err) {
@@ -22,7 +23,7 @@ authRouter.post('/register', async (req, res, next) => {
   }
 });
 
-authRouter.post('/login', async (req, res, next) => {
+authRouter.post('/login', loginLimiter, async (req, res, next) => {
   try {
     const { email, password } = z.object(credentials).parse(req.body);
     res.json(await login(email, password));

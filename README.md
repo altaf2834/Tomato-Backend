@@ -3,6 +3,7 @@
 Order API, queue-driven rider dispatch, live tracking (SSE), signed payment webhooks and an AI support endpoint.
 Node 20, TypeScript, Express, Postgres, Redis (GEO + BullMQ). One deployable: the API and the dispatch worker run in the same process.
 
+- Architecture, data model and trade-offs: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Interactive API docs: `GET /docs` (OpenAPI JSON at `/openapi.json`)
 - Health check: `GET /health`
 
@@ -83,10 +84,34 @@ ETA = remaining distance (rider -> restaurant -> customer before pickup, rider -
 Customers may cancel only in `PLACED`/`ACCEPTED`; the restaurant or an admin may cancel up to `READY`. `ACCEPTED` requires a successful payment.
 The legality of a transition is checked before the caller's role, so an illegal jump is always a 409.
 
+## Feature status
+
+| Item | Status |
+|---|---|
+| M1 Auth, roles, validation, one error format | Done |
+| M2 State machine and idempotent orders | Done |
+| M3 Rider locations (Redis GEO), offline after 60 s | Done |
+| M4 Dispatch: nearest rider, 30 s offers, race-safe | Done |
+| M5 Live tracking with ETA (SSE) | Done |
+| M6 Signed, idempotent payment webhook | Done |
+| M7 AI support (tool calls) and delay classification | Done |
+| G1 Dispatch race tests | Partial: `verify` and `simulate` are scripts against a running server, not a unit-test framework |
+| G2 Simulator (default 300 orders, 100 riders; configurable) | Done |
+| Bonus: rate limiting | Done (login, register, orders, support) |
+| Bonus: batching | Done (same-restaurant: a rider already collecting gets the next order first; shown as `batched_with`) |
+| Bonus: surge-aware assignment | Not built |
+
+## Test logins
+
+There are no fixed passwords in the repo.
+- **Test actors:** `POST /api/eval/actors` (with `ENABLE_EVAL=true`) returns ready-to-use riders, restaurants and customers, each with a JWT.
+- **Your own account:** `POST /api/auth/register` for customer, rider or restaurant, then `POST /api/auth/login`.
+- **Admin:** created at startup from `ADMIN_EMAIL` and `ADMIN_PASSWORD`, then `POST /api/auth/login`.
+
 ## Testing
 
 ```bash
-npm run verify     # ~90 s: 51 end-to-end checks against a running server (auth, state machine, webhook, dispatch, timeout, offline, capacity, SSE, support)
+npm run verify     # ~90 s: about 55 end-to-end checks against a running server (auth, state machine, webhook, dispatch, timeout, offline, capacity, SSE, support)
 npm run simulate   # 100 riders / 300 orders over 2 min; reports double assignments and capacity violations
 ```
 
@@ -106,6 +131,8 @@ The design stays correct with several app instances, because correctness lives i
 
 **Recovery after a Redis restart.** Postgres is the source of truth; Redis holds only the queue, timers and rider positions. A background sweep every 10 s expires offers whose timer was lost and restarts dispatch for any READY order with no rider and no live dispatch loop, so a Redis restart cannot strand an order. Riders reappear on their next ping.
 
+**Rate limiting and batching (bonus).** Limits are per client: 10 login attempts per minute per IP and email, 100 registrations per minute per IP, 120 orders and 30 support questions per minute per user. They return `429 RATE_LIMITED` and sit far above normal use. Batching only reorders dispatch candidates: a rider already collecting another READY order from the same restaurant is tried first, and the usual capacity and offer rules still apply.
+
 **Payments.** The signature is verified over the raw body with a timing-safe compare, timestamps older than 5 minutes are rejected, event ids are stored (`payment_events` primary key) so a replay is a no-op, and the amount must match the order total.
 
 **AI support.** The model has two tools (`get_order_status`, `get_delay_analysis`) that read real order data, scoped to what the caller may see. The prompt forbids stating anything a tool did not return, the response also includes the status straight from the database, and if the LLM is unavailable the endpoint answers from the same data using templates. Delay reasons for ops (`PAYMENT_PENDING`, `RESTAURANT_NOT_ACCEPTING`, `RESTAURANT_PREPARING_SLOW`, `NO_RIDER_AVAILABLE`, `RIDER_SLOW_TO_PICKUP`, `DELIVERY_SLOW`) come from deterministic rules on time-in-stage, not from the model.
@@ -115,4 +142,9 @@ The design stays correct with several app instances, because correctness lives i
 - The order body shape and the `amount == total` check are assumptions; `drop` defaults to the restaurant's location.
 - ETA uses straight-line distance at a fixed speed, no road routing.
 - Dispatch radius is 5 km; offers retry every 3 s while an order is READY and no rider is free.
-- Not implemented: order batching, surge-aware assignment, rate limiting.
+- Not implemented: surge-aware assignment. Rate limits are in memory (per instance).
+
+## AI usage log
+
+- **Claude (Anthropic)** was used as a pair-programming assistant: planning the architecture, drafting the modules, the verification and simulation scripts, this documentation, and debugging deployment problems. I ran the code locally and on Render, ran the checks, and fixed configuration issues myself.
+- **In the product:** the support endpoint calls a Groq-hosted model (`openai/gpt-oss-120b`) with two read-only tools. Its answers are constrained to tool results, and the endpoint falls back to database templates if the model is unavailable.

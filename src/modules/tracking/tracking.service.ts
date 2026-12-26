@@ -22,10 +22,16 @@ const ACTIVE = `SELECT o.id, o.status, o.drop_lat, o.drop_lng, r.lat AS rlat, r.
 
 // Called on every rider ping: fan the new position (and fresh ETA) out to each order they carry.
 export async function publishRiderLocation(riderId: string, lat: number, lng: number) {
+  const idleKey = `rider:idle:${riderId}`;
+  if (await redis.exists(idleKey)) return; // recently found to carry nothing: skip the database
   const { rows } = await pool.query(`${ACTIVE} WHERE o.rider_id = $1 AND o.status IN ('READY','PICKED_UP')`, [riderId]);
+  if (!rows.length) await redis.set(idleKey, '1', 'EX', 5);
   await Promise.all(rows.map((o) =>
     publishOrderEvent(o.id, 'location', { lat, lng, status: o.status, eta_seconds: etaSeconds(o, { lat, lng }) })));
 }
+
+// Called when a rider accepts an order, so their next ping is looked up straight away.
+export const markRiderBusy = (riderId: string) => redis.del(`rider:idle:${riderId}`);
 
 export async function snapshot(orderId: string, riderLocation: { lat: number; lng: number } | null) {
   const { rows: [o] } = await pool.query(`${ACTIVE} WHERE o.id = $1`, [orderId]);

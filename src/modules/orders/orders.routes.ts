@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { AppError } from '../../lib/errors';
 import { h, uuid } from '../../lib/http';
 import { requireRole } from '../../middleware/auth';
-import { changeStatus, createOrder, getOrder, toJson } from './orders.service';
+import { orderLimiter } from '../../middleware/rateLimit';
+import { batchedWith, changeStatus, createOrder, getOrder, toJson } from './orders.service';
 
 const point = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) });
 const items = z.array(z.object({ name: z.string().optional(), price: z.number().nonnegative(), quantity: z.number().int().positive().default(1) })).min(1);
@@ -13,7 +14,7 @@ const createSchema = z.object({
 
 export const ordersRouter = Router();
 
-ordersRouter.post('/', requireRole('customer'), h(async (req, res) => {
+ordersRouter.post('/', requireRole('customer'), orderLimiter, h(async (req, res) => {
   const key = req.header('idempotency-key')?.trim();
   if (!key || key.length > 200) throw new AppError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key header is required');
   const b = createSchema.parse(req.body);
@@ -23,7 +24,8 @@ ordersRouter.post('/', requireRole('customer'), h(async (req, res) => {
 }));
 
 ordersRouter.get('/:id', requireRole('customer', 'restaurant', 'rider', 'admin'), h(async (req, res) => {
-  res.json(toJson(await getOrder(res.locals.user, uuid(req.params.id))));
+  const order = await getOrder(res.locals.user, uuid(req.params.id));
+  res.json({ ...toJson(order), batched_with: await batchedWith(order) });
 }));
 
 const statusSchema = z.object({ status: z.enum(['ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED']) });

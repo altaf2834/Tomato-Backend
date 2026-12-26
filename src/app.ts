@@ -2,6 +2,7 @@ import express from 'express';
 import helmet from 'helmet';
 import { env } from './config/env';
 import { pool } from './db/pool';
+import { countRequests } from './lib/metrics';
 import { AppError } from './lib/errors';
 import { errorHandler } from './middleware/error';
 import { authRouter } from './modules/auth/auth.routes';
@@ -16,6 +17,8 @@ import { supportRouter } from './modules/support/support.routes';
 import { redis } from './redis/client';
 
 export const app = express();
+app.set('trust proxy', 1); // behind the host's load balancer: use the real client IP
+app.use(countRequests);
 app.use(helmet());
 // The raw body is kept for payment webhook signature checks.
 app.use(express.json({ limit: '100kb', verify: (req, _res, buf) => { (req as any).rawBody = buf; } }));

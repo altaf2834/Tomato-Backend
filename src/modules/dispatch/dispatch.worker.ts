@@ -28,6 +28,17 @@ async function tryOffer(orderId: string, riderId: string): Promise<string | null
   });
 }
 
+// Batching: a rider already collecting another order from the same restaurant is offered this one first
+// (two orders, one pickup). Capacity rules are unchanged; this only reorders the candidates.
+async function preferBatching(orderId: string, riders: string[]): Promise<string[]> {
+  if (!riders.length) return riders;
+  const { rows } = await pool.query(
+    `SELECT DISTINCT o2.rider_id FROM orders o JOIN orders o2 ON o2.restaurant_id = o.restaurant_id AND o2.id <> o.id
+     WHERE o.id = $1 AND o2.status = 'READY' AND o2.rider_id = ANY($2::uuid[])`, [orderId, riders]);
+  const batch = new Set(rows.map((r) => r.rider_id as string));
+  return [...riders.filter((r) => batch.has(r)), ...riders.filter((r) => !batch.has(r))];
+}
+
 async function assign(orderId: string) {
   const { rows: [o] } = await pool.query(
     `SELECT o.status, o.rider_id, r.lat, r.lng FROM orders o JOIN restaurants r ON r.id = o.restaurant_id WHERE o.id = $1`, [orderId]);
@@ -35,7 +46,7 @@ async function assign(orderId: string) {
   await redis.set(alive(orderId), '1', 'EX', 15);
   const { rowCount } = await pool.query(`SELECT 1 FROM offers WHERE order_id = $1 AND status = 'PENDING'`, [orderId]);
   if (rowCount) return;
-  for (const riderId of await nearbyOnlineRiders(o.lat, o.lng, RADIUS_KM)) {
+  for (const riderId of await preferBatching(orderId, await nearbyOnlineRiders(o.lat, o.lng, RADIUS_KM))) {
     const offerId = await tryOffer(orderId, riderId);
     if (offerId) {
       await dispatchQueue.add('expire', { offerId }, { delay: OFFER_TTL_MS, removeOnComplete: true });
@@ -52,7 +63,15 @@ async function expire(offerId: string) {
 
 export function startDispatchWorker() {
   const worker = new Worker('dispatch', async (job) => {
-    if (job.name === 'assign') await assign(job.data.orderId);
+    if (job.name === 'assign') {
+      try {
+        await assign(job.data.orderId);
+      } catch (err) {
+        // A transient error (deadlock, dropped connection) must not end the retry loop for this order.
+        console.error('assign failed, retrying shortly', err);
+        await enqueueAssign(job.data.orderId, RETRY_MS);
+      }
+    }
     else if (job.name === 'expire') await expire(job.data.offerId);
   }, { connection: bullConnection, concurrency: 10 });
   worker.on('failed', (job, err) => console.error(`dispatch job ${job?.name} failed`, err));

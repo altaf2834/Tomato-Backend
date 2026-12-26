@@ -7,6 +7,7 @@ const SECRET = process.env.WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test';
 type R = { status: number; body: any };
 type Actor = { id: string; token: string };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const jitter = () => Math.random() - 0.5; // +-0.5 degrees (~55 km): each run gets its own area, so earlier runs' riders never interfere
 const code = (r: R) => r.body?.error?.code;
 
 async function api(method: string, path: string, token?: string, body?: unknown, headers: Record<string, string> = {}): Promise<R> {
@@ -38,8 +39,10 @@ async function actors(riders: number, customers: number, near: { lat: number; ln
 const ping = (r: Actor, lat: number, lng: number) => api('POST', `/api/riders/${r.id}/location`, r.token, { lat, lng });
 const offersOf = async (r: Actor): Promise<{ offer_id: string; order_id: string }[]> => (await api('GET', `/api/riders/${r.id}/offers`, r.token)).body?.offers ?? [];
 const setStatus = (id: string, tok: string, status: string) => api('POST', `/api/orders/${id}/status`, tok, { status });
+const created: { id: string; token: string }[] = []; // cancelled at the end so reruns start clean
 async function prep(c: Actor, rest: Actor, total = 200) { // create + pay + restaurant accepts
   const o = await api('POST', '/api/orders', c.token, { restaurant_id: rest.id, total }, { 'Idempotency-Key': randomUUID() });
+  created.push({ id: o.body.id, token: rest.token });
   await webhook(o.body.id, total, randomUUID());
   await setStatus(o.body.id, rest.token, 'ACCEPTED');
   return o.body.id as string;
@@ -76,6 +79,12 @@ async function basics() {
   check('cannot self-register as admin', r.status === 400);
   r = await api('POST', '/api/auth/login', undefined, { email, password: 'wrongpass1' });
   check('wrong password (401)', r.status === 401 && code(r) === 'INVALID_CREDENTIALS');
+  let limited: R | null = null;
+  for (let i = 0; i < 12 && !limited; i++) {
+    const x = await api('POST', '/api/auth/login', undefined, { email: `brute-${email}`, password: 'wrongpass1' });
+    if (x.status === 429) limited = x;
+  }
+  check('bonus rate limiting: repeated failed logins get 429', !!limited && code(limited) === 'RATE_LIMITED');
   r = await api('POST', '/api/auth/login', undefined, { email, password: 'password123' });
   check('login works', r.status === 200 && !!r.body?.token);
   r = await api('GET', '/nope');
@@ -152,7 +161,7 @@ async function basics() {
 }
 
 async function timeoutScenario() {
-  const near = { lat: 19.07, lng: 72.87 }; const a = await actors(2, 1, near); const [A, B] = a.riders; const rest = a.restaurants[0];
+  const near = { lat: 19.07 + jitter(), lng: 72.87 + jitter() }; const a = await actors(2, 1, near); const [A, B] = a.riders; const rest = a.restaurants[0];
   const pingAll = () => Promise.all([A, B].map((r) => ping(r, near.lat, near.lng)));
   await pingAll(); const timer = setInterval(pingAll, 4000);
   const o = await prep(a.customers[0], rest); await setStatus(o, rest.token, 'READY'); const t0 = Date.now();
@@ -172,7 +181,7 @@ async function timeoutScenario() {
 }
 
 async function offlineScenario() {
-  const near = { lat: 13.08, lng: 80.27 }; const a = await actors(1, 1, near); const [R] = a.riders; const rest = a.restaurants[0];
+  const near = { lat: 13.08 + jitter(), lng: 80.27 + jitter() }; const a = await actors(1, 1, near); const [R] = a.riders; const rest = a.restaurants[0];
   await ping(R, near.lat, near.lng);
   const o = await prep(a.customers[0], rest);
   await sleep(62000); // rider silent for > 60s
@@ -184,7 +193,7 @@ async function offlineScenario() {
 }
 
 async function capacityScenario() {
-  const near = { lat: 22.57, lng: 88.36 }; const a = await actors(1, 2, near, 1); const [R] = a.riders; const rest = a.restaurants[0]; const [c1, c2] = a.customers;
+  const near = { lat: 22.57 + jitter(), lng: 88.36 + jitter() }; const a = await actors(1, 2, near, 1); const [R] = a.riders; const rest = a.restaurants[0]; const [c1, c2] = a.customers;
   await ping(R, near.lat, near.lng); const timer = setInterval(() => { ping(R, near.lat, near.lng); }, 4000);
   const o1 = await prep(c1, rest); const stream = await openStream(`/api/orders/${o1}/track`, c1.token);
   await setStatus(o1, rest.token, 'READY');
@@ -215,11 +224,34 @@ async function capacityScenario() {
   stream.close(); clearInterval(timer);
 }
 
+async function batchingScenario() {
+  const near = { lat: 18.52 + jitter(), lng: 73.85 + jitter() }; const a = await actors(2, 2, near); const [A, B] = a.riders; const rest = a.restaurants[0]; const [c1, c2] = a.customers;
+  const pingAll = () => Promise.all([A, B].map((r) => ping(r, near.lat, near.lng)));
+  await pingAll(); const timer = setInterval(pingAll, 4000);
+  const find = (orderId: string) => waitFor(async () => {
+    for (const r of [A, B]) { const of = (await offersOf(r)).find((x) => x.order_id === orderId); if (of) return { r, of }; }
+    return null;
+  }, 12000);
+  const o1 = await prep(c1, rest), o2 = await prep(c2, rest);
+  await setStatus(o1, rest.token, 'READY');
+  const first = await find(o1);
+  if (!first) { check('bonus batching: first order is offered', false); clearInterval(timer); return; }
+  await api('POST', `/api/riders/${first.r.id}/offers/${first.of.offer_id}/accept`, first.r.token);
+  await setStatus(o2, rest.token, 'READY');
+  const second = await find(o2);
+  check('bonus batching: 2nd order from the same restaurant goes to the rider already collecting', second?.r === first.r);
+  if (second) await api('POST', `/api/riders/${second.r.id}/offers/${second.of.offer_id}/accept`, second.r.token);
+  const view = await api('GET', `/api/orders/${o2}`, c2.token);
+  check('bonus batching: order shows batched_with', Array.isArray(view.body?.batched_with) && view.body.batched_with.includes(o1));
+  clearInterval(timer);
+}
+
 async function main() {
   console.log(`Verifying ${BASE}\n--- basics ---`);
   await basics();
   console.log('--- dispatch, offline and capacity (runs in parallel, ~75s) ---');
-  await Promise.all([timeoutScenario(), offlineScenario(), capacityScenario()]);
+  await Promise.all([timeoutScenario(), offlineScenario(), capacityScenario(), batchingScenario()]);
+  await Promise.all(created.map((c) => setStatus(c.id, c.token, 'CANCELLED'))); // stop leftover READY orders from being re-offered
   const failed = results.filter((x) => !x).length;
   console.log(`\n${results.length - failed}/${results.length} checks passed${failed ? `, ${failed} FAILED` : ''}`);
   process.exit(failed ? 1 : 0);
